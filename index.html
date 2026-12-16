@@ -63,24 +63,24 @@ NARRATOR-Pria(30): Dari balik pintu, terdengar ketukan.</textarea>
 (() => {
   const SR = 44100;
 
-  // ====== GANTI API KEY DI SINI ======
+  // ====== API KEY & MODEL ======
   const GROQ_API_KEY = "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";
   const GROQ_MODEL   = "openai/gpt-oss-120b";
-  // ===================================
+  // =============================
 
-  const state = { finalBuffer: null };
+  const state = { finalBuffer: null, charVoices: {} };
   const $ = id => document.getElementById(id);
   const statusEl = $("status"), player = $("player");
   const btnGo = $("go"), btnDl = $("dl"), naskahEl = $("naskah");
   const log = t => { statusEl.textContent = t; };
 
-  // ---------- 1. GROQ PARSE + VALIDASI FORMAT ----------
+  // ---------- 1. GROQ PARSE + VALIDASI ----------
   const GROQ_SYS = `Kamu sutradara audio profesional. Baca naskah dan keluarkan JSON array segmen.
 
 ATURAN FORMAT NASKAH (WAJIB):
 - Setiap speaker HARUS punya gender: "NAMA-Pria:" atau "NAMA-Wanita:".
 - Umur opsional ditulis dalam kurung setelah gender: "ANDI-Pria(12):".
-- Jika baris dialog tidak punya "-Pria" / "-Wanita", tambahkan field "error":"missing_gender" pada segmen itu dan JANGAN dianggap valid.
+- Jika baris dialog tidak punya "-Pria" / "-Wanita", tambahkan field "error":"missing_gender" pada segmen itu.
 - Jika tidak ada umur, default 17 (dewasa).
 
 ATURAN OUTPUT JSON:
@@ -102,7 +102,7 @@ ATURAN OUTPUT JSON:
 - pause: {"type":"pause","seconds":1.0}
 
 ATURAN AGE_GROUP:
-- age < 10  -> "anak"
+- age < 10 -> "anak"
 - 10 <= age <= 16 -> "remaja"
 - age >= 17 -> "dewasa"
 
@@ -141,7 +141,7 @@ Teks dialog harus persis seperti naskah (jangan diterjemahkan).`;
     return JSON.parse(content);
   }
 
-  // ---------- 2. VALIDASI & FALLBACK PARSER LOKAL ----------
+  // ---------- 2. VALIDASI ----------
   function validateSegments(segs) {
     const invalid = [];
     for (const s of segs) {
@@ -164,89 +164,55 @@ Teks dialog harus persis seperti naskah (jangan diterjemahkan).`;
     return { segs, invalid };
   }
 
-  // ---------- 3. EDGE TTS ----------
-  const escapeXml = s => s
-    .replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;")
-    .replace(/"/g,"&quot;").replace(/'/g,"&apos;");
+  // ---------- 3. GROQ TTS (PlayAI) ----------
+  const VOICE_POOL = {
+    dewasa_pria:   ["Fritz-PlayAI", "Austin-PlayAI", "Mason-PlayAI", "Troy-PlayAI", "Chip-PlayAI"],
+    dewasa_wanita: ["Celeste-PlayAI", "Cheyenne-PlayAI", "Autumn-PlayAI", "Hannah-PlayAI", "Luna-PlayAI"],
+    remaja_pria:   ["Troy-PlayAI", "Mason-PlayAI", "Chip-PlayAI", "Austin-PlayAI", "Fritz-PlayAI"],
+    remaja_wanita: ["Luna-PlayAI", "Hannah-PlayAI", "Autumn-PlayAI", "Cheyenne-PlayAI", "Celeste-PlayAI"],
+    anak_pria:     ["Chip-PlayAI", "Troy-PlayAI", "Mason-PlayAI", "Austin-PlayAI", "Fritz-PlayAI"],
+    anak_wanita:   ["Autumn-PlayAI", "Luna-PlayAI", "Hannah-PlayAI", "Cheyenne-PlayAI", "Celeste-PlayAI"],
+  };
 
-  function pickEdgeVoice(seg) {
-    const style = (seg.voice_style || "").toLowerCase();
-    const gender = (seg.gender || "").toLowerCase();
+  function assignVoices(segs) {
+    const map = {};
+    const used = new Set();
 
-    if (style.includes("anak")) {
-      return gender === "female" ? "id-ID-GadisNeural" : "id-ID-ArdiNeural";
-    }
-    if (style.includes("remaja")) {
-      return gender === "female" ? "id-ID-GadisNeural" : "id-ID-ArdiNeural";
-    }
-    if (style.includes("dewasa")) {
-      return gender === "female" ? "id-ID-GadisNeural" : "id-ID-ArdiNeural";
-    }
-    return gender === "female" ? "id-ID-GadisNeural" : "id-ID-ArdiNeural";
-  }
-
-  function toneToProsody(seg) {
-    const t = (seg.tone || "").toLowerCase();
-    const style = (seg.voice_style || "").toLowerCase();
-
-    // Umur: anak -> pitch lebih tinggi, remaja -> sedikit tinggi, dewasa -> normal
-    let rate = "+0%", pitch = "+0%";
-    if (style.includes("anak")) { pitch = "+15%"; rate = "+5%"; }
-    else if (style.includes("remaja")) { pitch = "+8%"; rate = "+3%"; }
-
-    if (t.includes("scared") || t.includes("takut")) return { rate: rate, pitch: "-5%" };
-    if (t.includes("sad") || t.includes("sedih")) return { rate: "-10%", pitch: "-3%" };
-    if (t.includes("angry") || t.includes("marah")) return { rate: "+10%", pitch: "+10%" };
-    if (t.includes("excited") || t.includes("senang")) return { rate: "+8%", pitch: "+5%" };
-    if (t.includes("narator")) return { rate: "-5%", pitch: "+0%" };
-    return { rate, pitch };
-  }
-
-  async function edgeTTS(text, voice, prosody) {
-    return new Promise((resolve, reject) => {
-      const token = "6A5AA1D4EAFF4E9FB37E23D68491D6F4";
-      const wsUrl = "wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1?TrustedClientToken=" + token;
-      const ws = new WebSocket(wsUrl);
-      ws.binaryType = "arraybuffer";
-
-      const reqId = (crypto.randomUUID ? crypto.randomUUID().replace(/-/g,"") : Math.random().toString(36).slice(2));
-      const chunks = [];
-      let done = false;
-
-      ws.onopen = () => {
-        const ts = new Date().toUTCString();
-        const config = `X-Timestamp:${ts}\r\nContent-Type:application/json; charset=utf-8\r\nPath:speech.config\r\n\r\n{"context":{"synthesis":{"audio":{"metadataoptions":{"sentenceBoundaryEnabled":"false","wordBoundaryEnabled":"false"},"outputFormat":"audio-24khz-48kbitrate-mono-mp3"}}}}\r\n`;
-        ws.send(config);
-
-        const ssml = `<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='id-ID'><voice name='${voice}'><prosody rate='${prosody.rate}' pitch='${prosody.pitch}'>${escapeXml(text)}</prosody></voice></speak>`;
-        const ts2 = new Date().toUTCString();
-        const msg = `X-RequestId:${reqId}\r\nContent-Type:application/ssml+xml\r\nX-Timestamp:${ts2}Z\r\nPath:ssml\r\n\r\n${ssml}`;
-        ws.send(msg);
-      };
-
-      ws.onmessage = (ev) => {
-        if (typeof ev.data === "string") {
-          if (ev.data.includes("Path:turn.end")) { done = true; ws.close(); }
-        } else {
-          const buf = new Uint8Array(ev.data);
-          const headerLen = (buf[0] << 8) | buf[1];
-          const audio = buf.slice(2 + headerLen);
-          if (audio.length > 0) chunks.push(audio);
+    for (const s of segs) {
+      if (s.type !== "voice") continue;
+      if (!map[s.speaker]) {
+        const pool = VOICE_POOL[s.voice_style] || VOICE_POOL.dewasa_pria;
+        let pick = pool.find(v => !used.has(v));
+        if (!pick) {
+          const idx = Object.keys(map).length % pool.length;
+          pick = pool[idx];
         }
-      };
-      ws.onerror = () => reject(new Error("Edge TTS WS error"));
-      ws.onclose = () => {
-        if (!done) return;
-        const total = chunks.reduce((a,b)=>a+b.length,0);
-        const out = new Uint8Array(total);
-        let off = 0;
-        for (const c of chunks) { out.set(c, off); off += c.length; }
-        resolve(out.buffer);
-      };
-    });
+        map[s.speaker] = pick;
+        used.add(pick);
+      }
+    }
+    return map;
   }
 
-  async function decodeMp3ToMono(arrayBuffer) {
+  async function groqTTS(text, voice) {
+    const res = await fetch("https://api.groq.com/openai/v1/audio/speech", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Authorization": "Bearer " + GROQ_API_KEY
+      },
+      body: JSON.stringify({
+        model: "playai-tts",
+        input: text,
+        voice: voice,
+        response_format: "wav"
+      })
+    });
+    if (!res.ok) throw new Error("Groq TTS " + res.status + ": " + (await res.text()).slice(0, 200));
+    return await res.arrayBuffer();
+  }
+
+  async function decodeWavToMono(arrayBuffer) {
     const tmpCtx = new (window.AudioContext || window.webkitAudioContext)();
     const audioBuf = await tmpCtx.decodeAudioData(arrayBuffer.slice(0));
     const outLen = Math.ceil(audioBuf.duration * SR);
@@ -360,21 +326,18 @@ Teks dialog harus persis seperti naskah (jangan diterjemahkan).`;
   async function proses() {
     btnGo.disabled = true; btnDl.disabled = true;
     try {
-      if (!GROQ_API_KEY || GROQ_API_KEY.includes("xxxx")) {
-        throw new Error("API key Groq belum diisi. Ganti variabel GROQ_API_KEY di dalam HTML.");
-      }
-
       log("🧠 Groq menganalisis naskah...");
       let segs = await groqParse(naskahEl.value);
 
-      // validasi gender & age
       const { segs: validated, invalid } = validateSegments(segs);
       if (invalid.length > 0) {
         throw new Error("❌ Format nama tidak valid:\n" + invalid.join("\n") + "\n\nGunakan format NAMA-Gender(umur): dialog. Contoh: ANDI-Pria(12): Halo.");
       }
       segs = validated;
 
-      log("Groq: " + segs.length + " segmen valid.");
+      state.charVoices = assignVoices(segs);
+      const charList = Object.entries(state.charVoices).map(([k,v]) => `${k} → ${v}`).join("\n");
+      log("Groq: " + segs.length + " segmen valid.\n🎭 Mapping suara:\n" + charList);
 
       let estTotal = 0;
       for (const s of segs) {
@@ -396,11 +359,10 @@ Teks dialog harus persis seperti naskah (jangan diterjemahkan).`;
           log(`🔊 SFX [${i+1}/${segs.length}]: ${s.cue}`);
           parts.push(makeSfx(s.cue, s.duration || 1.5, s.intensity));
         } else if (s.type === "voice") {
-          log(`🎙️ TTS [${i+1}/${segs.length}] ${s.speaker}-${s.gender}(${s.age_group}): "${(s.text||"").slice(0,30)}..."`);
-          const voice = pickEdgeVoice(s);
-          const prosody = toneToProsody(s);
-          const mp3 = await edgeTTS(s.text, voice, prosody);
-          const mono = await decodeMp3ToMono(mp3);
+          const voice = state.charVoices[s.speaker];
+          log(`🎙️ TTS [${i+1}/${segs.length}] ${s.speaker}-${s.gender}(${s.age_group}) → ${voice}\n"${(s.text||"").slice(0,40)}..."`);
+          const wav = await groqTTS(s.text, voice);
+          const mono = await decodeWavToMono(wav);
           parts.push(mono);
         }
       }
@@ -420,7 +382,7 @@ Teks dialog harus persis seperti naskah (jangan diterjemahkan).`;
       player.style.display = "block";
       player.play().catch(()=>{});
       btnDl.disabled = false;
-      log("✅ Selesai. Durasi " + (final.length/SR).toFixed(1) + " detik.");
+      log("✅ Selesai. Durasi " + (final.length/SR).toFixed(1) + " detik.\n🎭 Mapping suara:\n" + charList);
     } catch (e) {
       log("❌ " + e.message);
     } finally {
