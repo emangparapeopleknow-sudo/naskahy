@@ -1,0 +1,445 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>Naskah Audio — Groq Auto-Dubbing</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin:0; padding:16px; background:#0e0e11; color:#e6e6e6;
+         font-family:system-ui,-apple-system,sans-serif; }
+  h1 { font-size:18px; margin:0 0 8px; }
+  .hint { font-size:12px; color:#888; margin-bottom:10px; line-height:1.5; }
+  code { background:#222; padding:1px 5px; border-radius:4px; color:#9cf; }
+  textarea {
+    width:100%; height:240px; background:#1a1a20; color:#e6e6e6;
+    border:1px solid #2a2a33; border-radius:8px; padding:10px;
+    font-family:ui-monospace,Menlo,monospace; font-size:13px;
+    resize:vertical;
+  }
+  button {
+    width:100%; padding:14px; margin-top:10px;
+    background:#4caf50; color:#fff; border:0;
+    border-radius:8px; font-size:16px; font-weight:600;
+    cursor:pointer;
+  }
+  button:disabled { background:#333; color:#777; cursor:not-allowed; }
+  button.secondary { background:#2a2a33; color:#ccc; }
+  #status {
+    margin-top:12px; padding:10px;
+    background:#1a1a20; border-radius:8px;
+    font-size:13px; color:#aaa; min-height:40px;
+    white-space:pre-wrap;
+  }
+  audio { width:100%; margin-top:10px; }
+</style>
+</head>
+<body>
+
+<h1>🎙️ Naskah → Audio</h1>
+<div class="hint">
+  <b>Format wajib:</b> <code>NAMA-Pria: dialog</code> atau <code>NAMA-Wanita: dialog</code><br>
+  Umur (opsional, default 17): <code>ANDI-Pria(12): dialog</code> → remaja.<br>
+  <code>&lt;10</code> anak, <code>10–16</code> remaja, <code>≥17</code> dewasa.<br>
+  <code>[PAUSE: 1.5]</code> · <code>[SFX: knock|footsteps|door|wind|rain|heartbeat|whisper|static]</code> · <code>[BGM: horror|sad|tension|cheerful|ambient]</code>
+</div>
+
+<textarea id="naskah">NARRATOR-Pria(30): Malam itu sunyi sekali.
+[PAUSE: 1.0]
+ANDI-Pria(12): Ada yang denger itu?
+[SFX: knock]
+SARI-Wanita(8): Aku takut.
+[PAUSE: 1.5]
+[BGM: horror]
+NARRATOR-Pria(30): Dari balik pintu, terdengar ketukan.</textarea>
+
+<button id="go">▶ PROSES 1 KLIK</button>
+<button id="dl" class="secondary" disabled>⬇ Download WAV</button>
+
+<div id="status">Siap.</div>
+<audio id="player" controls style="display:none"></audio>
+
+<script>
+(() => {
+  const SR = 44100;
+
+  // ====== GANTI API KEY DI SINI ======
+  const GROQ_API_KEY = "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";
+  const GROQ_MODEL   = "openai/gpt-oss-120b";
+  // ===================================
+
+  const state = { finalBuffer: null };
+  const $ = id => document.getElementById(id);
+  const statusEl = $("status"), player = $("player");
+  const btnGo = $("go"), btnDl = $("dl"), naskahEl = $("naskah");
+  const log = t => { statusEl.textContent = t; };
+
+  // ---------- 1. GROQ PARSE + VALIDASI FORMAT ----------
+  const GROQ_SYS = `Kamu sutradara audio profesional. Baca naskah dan keluarkan JSON array segmen.
+
+ATURAN FORMAT NASKAH (WAJIB):
+- Setiap speaker HARUS punya gender: "NAMA-Pria:" atau "NAMA-Wanita:".
+- Umur opsional ditulis dalam kurung setelah gender: "ANDI-Pria(12):".
+- Jika baris dialog tidak punya "-Pria" / "-Wanita", tambahkan field "error":"missing_gender" pada segmen itu dan JANGAN dianggap valid.
+- Jika tidak ada umur, default 17 (dewasa).
+
+ATURAN OUTPUT JSON:
+- Hanya JSON valid, tanpa markdown, tanpa penjelasan.
+- Bentuk array: [{"type":"voice|sfx|bgm|pause", ...}]
+- voice: {
+    "type":"voice",
+    "speaker":"ANDI",
+    "gender":"male|female",
+    "age":12,
+    "age_group":"anak|remaja|dewasa",
+    "tone":"calm|scared|sad|angry|narator|excited",
+    "text":"dialog",
+    "voice_style":"anak_pria|anak_wanita|remaja_pria|remaja_wanita|dewasa_pria|dewasa_wanita",
+    "error": null
+  }
+- sfx: {"type":"sfx","cue":"knock|footsteps|door|wind|rain|heartbeat|whisper|static","intensity":"low|mid|high","duration":1.5}
+- bgm: {"type":"bgm","mood":"horror|sad|tension|cheerful|ambient","duration":10}
+- pause: {"type":"pause","seconds":1.0}
+
+ATURAN AGE_GROUP:
+- age < 10  -> "anak"
+- 10 <= age <= 16 -> "remaja"
+- age >= 17 -> "dewasa"
+
+ATURAN VOICE_STYLE:
+- anak + male -> "anak_pria"
+- anak + female -> "anak_wanita"
+- remaja + male -> "remaja_pria"
+- remaja + female -> "remaja_wanita"
+- dewasa + male -> "dewasa_pria"
+- dewasa + female -> "dewasa_wanita"
+
+Buang metadata (JUDUL, LOGLINE, GENRE, CHAPTER, BAB, SCENE, dll).
+Konversi [SFX: ...], [BGM: ...], [PAUSE: ...] ke segmen sesuai.
+Teks dialog harus persis seperti naskah (jangan diterjemahkan).`;
+
+  async function groqParse(naskah) {
+    const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Authorization": "Bearer " + GROQ_API_KEY
+      },
+      body: JSON.stringify({
+        model: GROQ_MODEL,
+        temperature: 0.2,
+        messages: [
+          { role: "system", content: GROQ_SYS },
+          { role: "user", content: naskah }
+        ]
+      })
+    });
+    if (!res.ok) throw new Error("Groq " + res.status + ": " + (await res.text()).slice(0, 300));
+    const data = await res.json();
+    let content = data.choices[0].message.content.trim();
+    content = content.replace(/^```json\s*/i, "").replace(/```$/,"").trim();
+    return JSON.parse(content);
+  }
+
+  // ---------- 2. VALIDASI & FALLBACK PARSER LOKAL ----------
+  function validateSegments(segs) {
+    const invalid = [];
+    for (const s of segs) {
+      if (s.type === "voice") {
+        if (!s.gender || !["male","female"].includes(s.gender)) {
+          invalid.push(`Segmen "${s.speaker || "?"}": gender tidak valid/tidak ada.`);
+        }
+        if (s.error) invalid.push(`Segmen "${s.speaker || "?"}": ${s.error}`);
+        if (!s.age_group) {
+          const age = Number(s.age ?? 17);
+          s.age_group = age < 10 ? "anak" : age <= 16 ? "remaja" : "dewasa";
+        }
+        if (!s.voice_style) {
+          const prefix = s.age_group;
+          const suffix = s.gender === "female" ? "wanita" : "pria";
+          s.voice_style = `${prefix}_${suffix}`;
+        }
+      }
+    }
+    return { segs, invalid };
+  }
+
+  // ---------- 3. EDGE TTS ----------
+  const escapeXml = s => s
+    .replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;")
+    .replace(/"/g,"&quot;").replace(/'/g,"&apos;");
+
+  function pickEdgeVoice(seg) {
+    const style = (seg.voice_style || "").toLowerCase();
+    const gender = (seg.gender || "").toLowerCase();
+
+    if (style.includes("anak")) {
+      return gender === "female" ? "id-ID-GadisNeural" : "id-ID-ArdiNeural";
+    }
+    if (style.includes("remaja")) {
+      return gender === "female" ? "id-ID-GadisNeural" : "id-ID-ArdiNeural";
+    }
+    if (style.includes("dewasa")) {
+      return gender === "female" ? "id-ID-GadisNeural" : "id-ID-ArdiNeural";
+    }
+    return gender === "female" ? "id-ID-GadisNeural" : "id-ID-ArdiNeural";
+  }
+
+  function toneToProsody(seg) {
+    const t = (seg.tone || "").toLowerCase();
+    const style = (seg.voice_style || "").toLowerCase();
+
+    // Umur: anak -> pitch lebih tinggi, remaja -> sedikit tinggi, dewasa -> normal
+    let rate = "+0%", pitch = "+0%";
+    if (style.includes("anak")) { pitch = "+15%"; rate = "+5%"; }
+    else if (style.includes("remaja")) { pitch = "+8%"; rate = "+3%"; }
+
+    if (t.includes("scared") || t.includes("takut")) return { rate: rate, pitch: "-5%" };
+    if (t.includes("sad") || t.includes("sedih")) return { rate: "-10%", pitch: "-3%" };
+    if (t.includes("angry") || t.includes("marah")) return { rate: "+10%", pitch: "+10%" };
+    if (t.includes("excited") || t.includes("senang")) return { rate: "+8%", pitch: "+5%" };
+    if (t.includes("narator")) return { rate: "-5%", pitch: "+0%" };
+    return { rate, pitch };
+  }
+
+  async function edgeTTS(text, voice, prosody) {
+    return new Promise((resolve, reject) => {
+      const token = "6A5AA1D4EAFF4E9FB37E23D68491D6F4";
+      const wsUrl = "wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1?TrustedClientToken=" + token;
+      const ws = new WebSocket(wsUrl);
+      ws.binaryType = "arraybuffer";
+
+      const reqId = (crypto.randomUUID ? crypto.randomUUID().replace(/-/g,"") : Math.random().toString(36).slice(2));
+      const chunks = [];
+      let done = false;
+
+      ws.onopen = () => {
+        const ts = new Date().toUTCString();
+        const config = `X-Timestamp:${ts}\r\nContent-Type:application/json; charset=utf-8\r\nPath:speech.config\r\n\r\n{"context":{"synthesis":{"audio":{"metadataoptions":{"sentenceBoundaryEnabled":"false","wordBoundaryEnabled":"false"},"outputFormat":"audio-24khz-48kbitrate-mono-mp3"}}}}\r\n`;
+        ws.send(config);
+
+        const ssml = `<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='id-ID'><voice name='${voice}'><prosody rate='${prosody.rate}' pitch='${prosody.pitch}'>${escapeXml(text)}</prosody></voice></speak>`;
+        const ts2 = new Date().toUTCString();
+        const msg = `X-RequestId:${reqId}\r\nContent-Type:application/ssml+xml\r\nX-Timestamp:${ts2}Z\r\nPath:ssml\r\n\r\n${ssml}`;
+        ws.send(msg);
+      };
+
+      ws.onmessage = (ev) => {
+        if (typeof ev.data === "string") {
+          if (ev.data.includes("Path:turn.end")) { done = true; ws.close(); }
+        } else {
+          const buf = new Uint8Array(ev.data);
+          const headerLen = (buf[0] << 8) | buf[1];
+          const audio = buf.slice(2 + headerLen);
+          if (audio.length > 0) chunks.push(audio);
+        }
+      };
+      ws.onerror = () => reject(new Error("Edge TTS WS error"));
+      ws.onclose = () => {
+        if (!done) return;
+        const total = chunks.reduce((a,b)=>a+b.length,0);
+        const out = new Uint8Array(total);
+        let off = 0;
+        for (const c of chunks) { out.set(c, off); off += c.length; }
+        resolve(out.buffer);
+      };
+    });
+  }
+
+  async function decodeMp3ToMono(arrayBuffer) {
+    const tmpCtx = new (window.AudioContext || window.webkitAudioContext)();
+    const audioBuf = await tmpCtx.decodeAudioData(arrayBuffer.slice(0));
+    const outLen = Math.ceil(audioBuf.duration * SR);
+    const offline = new OfflineAudioContext(1, outLen, SR);
+    const src = offline.createBufferSource();
+    src.buffer = audioBuf;
+    src.connect(offline.destination);
+    src.start();
+    const rendered = await offline.startRendering();
+    return rendered.getChannelData(0);
+  }
+
+  // ---------- 4. SFX / BGM synth ----------
+  function makeSfx(cue, duration, intensity) {
+    const len = Math.floor(duration * SR);
+    const out = new Float32Array(len);
+    const c = (cue || "").toLowerCase();
+    const gain = intensity === "high" ? 1.4 : intensity === "low" ? 0.6 : 1.0;
+
+    if (c.includes("knock")) {
+      [0, 0.35, 0.7].forEach(t => {
+        const s = Math.floor(t * SR), kl = Math.floor(0.12 * SR);
+        for (let i=0; i<kl && s+i<len; i++) {
+          const env = Math.exp(-i/(kl*0.3));
+          out[s+i] += Math.sin(2*Math.PI*180*(i/SR)) * env * 0.7;
+        }
+      });
+    } else if (c.includes("foot")) {
+      for (let t=0; t<duration; t+=0.45) {
+        const s = Math.floor(t*SR), sl = Math.floor(0.12*SR);
+        for (let i=0; i<sl && s+i<len; i++) {
+          const env = Math.exp(-i/(sl*0.4));
+          out[s+i] += (Math.random()*2-1) * env * 0.4;
+        }
+      }
+    } else if (c.includes("door")) {
+      for (let i=0;i<len;i++){
+        const t=i/SR;
+        const freq = 300 + Math.sin(t*12)*180;
+        out[i] = Math.sin(2*Math.PI*freq*t) * Math.exp(-t*0.4) * 0.3;
+      }
+    } else if (c.includes("wind")) {
+      let prev=0;
+      for (let i=0;i<len;i++){
+        const n = Math.random()*2-1;
+        prev = prev*0.95 + n*0.05;
+        out[i] = prev * Math.sin(Math.PI*i/len) * 0.6;
+      }
+    } else if (c.includes("rain")) {
+      for (let i=0;i<len;i++) out[i] = (Math.random()*2-1)*0.15;
+    } else if (c.includes("heart")) {
+      for (let t=0;t<duration;t+=0.8) {
+        const s=Math.floor(t*SR), l2=Math.floor(0.25*SR);
+        for (let i=0;i<l2 && s+i<len;i++){
+          const env=Math.exp(-i/(l2*0.25));
+          out[s+i]+=Math.sin(2*Math.PI*55*(i/SR))*env*0.9;
+        }
+      }
+    } else {
+      for (let i=0;i<len;i++) out[i] = (Math.random()*2-1)*0.12;
+    }
+    for (let i=0;i<len;i++) out[i] *= gain;
+    return out;
+  }
+
+  function makeBgm(mood, duration) {
+    const len = Math.floor(duration * SR);
+    const out = new Float32Array(len);
+    const c = (mood || "").toLowerCase();
+    const base = c.includes("horror")?55 : c.includes("sad")?220 : c.includes("tension")?110 : c.includes("cheerful")?330 : 165;
+    for (let i=0;i<len;i++){
+      const t = i/SR;
+      const lfo = Math.sin(2*Math.PI*0.1*t)*0.5+0.5;
+      const tone = Math.sin(2*Math.PI*base*t)*0.3
+                 + Math.sin(2*Math.PI*base*1.5*t)*0.15
+                 + Math.sin(2*Math.PI*base*2*t)*0.08;
+      const env = Math.min(1,t*0.5) * Math.min(1,(duration-t)*0.5);
+      out[i] = tone * lfo * env * 0.4;
+    }
+    return out;
+  }
+
+  // ---------- 5. WAV ENCODE ----------
+  function encodeWAV(samples, sampleRate) {
+    const buffer = new ArrayBuffer(44 + samples.length*2);
+    const view = new DataView(buffer);
+    const w = (off,s)=>{ for(let i=0;i<s.length;i++) view.setUint8(off+i, s.charCodeAt(i)); };
+    w(0,"RIFF"); view.setUint32(4,36+samples.length*2,true); w(8,"WAVE");
+    w(12,"fmt "); view.setUint32(16,16,true); view.setUint16(20,1,true);
+    view.setUint16(22,1,true); view.setUint32(24,sampleRate,true);
+    view.setUint32(28,sampleRate*2,true); view.setUint16(32,2,true);
+    view.setUint16(34,16,true); w(36,"data"); view.setUint32(40,samples.length*2,true);
+    let pos=44;
+    for(let i=0;i<samples.length;i++){
+      const s = Math.max(-1, Math.min(1, samples[i]));
+      view.setInt16(pos, s<0 ? s*0x8000 : s*0x7FFF, true);
+      pos+=2;
+    }
+    return new Blob([buffer], { type:"audio/wav" });
+  }
+
+  function concat(parts) {
+    const total = parts.reduce((a,b)=>a+b.length,0);
+    const out = new Float32Array(total);
+    let off=0;
+    for (const p of parts){ out.set(p, off); off+=p.length; }
+    return out;
+  }
+
+  // ---------- 6. MAIN ----------
+  async function proses() {
+    btnGo.disabled = true; btnDl.disabled = true;
+    try {
+      if (!GROQ_API_KEY || GROQ_API_KEY.includes("xxxx")) {
+        throw new Error("API key Groq belum diisi. Ganti variabel GROQ_API_KEY di dalam HTML.");
+      }
+
+      log("🧠 Groq menganalisis naskah...");
+      let segs = await groqParse(naskahEl.value);
+
+      // validasi gender & age
+      const { segs: validated, invalid } = validateSegments(segs);
+      if (invalid.length > 0) {
+        throw new Error("❌ Format nama tidak valid:\n" + invalid.join("\n") + "\n\nGunakan format NAMA-Gender(umur): dialog. Contoh: ANDI-Pria(12): Halo.");
+      }
+      segs = validated;
+
+      log("Groq: " + segs.length + " segmen valid.");
+
+      let estTotal = 0;
+      for (const s of segs) {
+        if (s.type === "pause") estTotal += s.seconds || 1;
+        else if (s.type === "sfx") estTotal += s.duration || 1.5;
+        else if (s.type === "voice") estTotal += Math.max(1, (s.text||"").split(/\s+/).length / 2.8);
+      }
+
+      let bgmMood = "ambient";
+      for (const s of segs) if (s.type === "bgm") bgmMood = s.mood || "ambient";
+      const bgmBuf = makeBgm(bgmMood, estTotal + 2);
+
+      const parts = [];
+      for (let i = 0; i < segs.length; i++) {
+        const s = segs[i];
+        if (s.type === "pause") {
+          parts.push(new Float32Array(Math.floor((s.seconds || 1) * SR)));
+        } else if (s.type === "sfx") {
+          log(`🔊 SFX [${i+1}/${segs.length}]: ${s.cue}`);
+          parts.push(makeSfx(s.cue, s.duration || 1.5, s.intensity));
+        } else if (s.type === "voice") {
+          log(`🎙️ TTS [${i+1}/${segs.length}] ${s.speaker}-${s.gender}(${s.age_group}): "${(s.text||"").slice(0,30)}..."`);
+          const voice = pickEdgeVoice(s);
+          const prosody = toneToProsody(s);
+          const mp3 = await edgeTTS(s.text, voice, prosody);
+          const mono = await decodeMp3ToMono(mp3);
+          parts.push(mono);
+        }
+      }
+
+      log("🎚️ Mixing...");
+      const vo = concat(parts);
+      const final = new Float32Array(vo.length);
+      for (let i=0;i<final.length;i++) {
+        const b = i < bgmBuf.length ? bgmBuf[i]*0.2 : 0;
+        final[i] = Math.max(-1, Math.min(1, vo[i] + b));
+      }
+
+      state.finalBuffer = final;
+      const blob = encodeWAV(final, SR);
+      const url = URL.createObjectURL(blob);
+      player.src = url;
+      player.style.display = "block";
+      player.play().catch(()=>{});
+      btnDl.disabled = false;
+      log("✅ Selesai. Durasi " + (final.length/SR).toFixed(1) + " detik.");
+    } catch (e) {
+      log("❌ " + e.message);
+    } finally {
+      btnGo.disabled = false;
+    }
+  }
+
+  btnGo.addEventListener("click", proses);
+  btnDl.addEventListener("click", () => {
+    if (!state.finalBuffer) return;
+    const blob = encodeWAV(state.finalBuffer, SR);
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "naskah_audio_" + Date.now() + ".wav";
+    a.click();
+    setTimeout(()=>URL.revokeObjectURL(url), 1000);
+  });
+})();
+</script>
+</body>
+</html>
