@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8"/>
 <meta name="viewport" content="width=device-width,initial-scale=1"/>
-<title>Naskah Audio — Groq Auto-Dubbing</title>
+<title>Naskah Audio — Groq Orpheus Auto-Dubbing</title>
 <style>
   * { box-sizing: border-box; }
   body { margin:0; padding:16px; background:#0e0e11; color:#e6e6e6;
@@ -66,6 +66,7 @@ NARRATOR-Pria(30): Dari balik pintu, terdengar ketukan.</textarea>
   // ====== API KEY & MODEL ======
   const GROQ_API_KEY = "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";
   const GROQ_MODEL   = "openai/gpt-oss-120b";
+  const GROQ_TTS_MODEL = "canopylabs/orpheus-v1-english";
   // =============================
 
   const state = { finalBuffer: null, charVoices: {} };
@@ -164,14 +165,17 @@ Teks dialog harus persis seperti naskah (jangan diterjemahkan).`;
     return { segs, invalid };
   }
 
-  // ---------- 3. GROQ TTS (PlayAI) ----------
+  // ---------- 3. GROQ TTS (Orpheus) ----------
+  // Voice Orpheus yang tersedia di Groq:
+  // Pria: troy, austin, daniel
+  // Wanita: hannah, diana, autumn
   const VOICE_POOL = {
-    dewasa_pria:   ["Fritz-PlayAI", "Austin-PlayAI", "Mason-PlayAI", "Troy-PlayAI", "Chip-PlayAI"],
-    dewasa_wanita: ["Celeste-PlayAI", "Cheyenne-PlayAI", "Autumn-PlayAI", "Hannah-PlayAI", "Luna-PlayAI"],
-    remaja_pria:   ["Troy-PlayAI", "Mason-PlayAI", "Chip-PlayAI", "Austin-PlayAI", "Fritz-PlayAI"],
-    remaja_wanita: ["Luna-PlayAI", "Hannah-PlayAI", "Autumn-PlayAI", "Cheyenne-PlayAI", "Celeste-PlayAI"],
-    anak_pria:     ["Chip-PlayAI", "Troy-PlayAI", "Mason-PlayAI", "Austin-PlayAI", "Fritz-PlayAI"],
-    anak_wanita:   ["Autumn-PlayAI", "Luna-PlayAI", "Hannah-PlayAI", "Cheyenne-PlayAI", "Celeste-PlayAI"],
+    dewasa_pria:   ["troy", "austin", "daniel"],
+    dewasa_wanita: ["hannah", "diana", "autumn"],
+    remaja_pria:   ["daniel", "troy", "austin"],
+    remaja_wanita: ["autumn", "hannah", "diana"],
+    anak_pria:     ["austin", "daniel", "troy"],
+    anak_wanita:   ["diana", "autumn", "hannah"],
   };
 
   function assignVoices(segs) {
@@ -194,6 +198,21 @@ Teks dialog harus persis seperti naskah (jangan diterjemahkan).`;
     return map;
   }
 
+  // Tambahkan vocal direction Orpheus berdasar tone & umur
+  function injectOrpheusTag(text, seg) {
+    const tone = (seg.tone || "").toLowerCase();
+    const style = (seg.voice_style || "").toLowerCase();
+    let tag = "";
+    if (tone.includes("scared") || tone.includes("takut")) tag = "[scared]";
+    else if (tone.includes("sad") || tone.includes("sedih")) tag = "[sad]";
+    else if (tone.includes("angry") || tone.includes("marah")) tag = "[angry]";
+    else if (tone.includes("excited") || tone.includes("senang")) tag = "[cheerful]";
+    else if (tone.includes("narator")) tag = "[calm]";
+    else if (style.includes("anak")) tag = "[cheerful]";
+    else if (style.includes("remaja")) tag = "[neutral]";
+    return `${tag} ${text}`.trim();
+  }
+
   async function groqTTS(text, voice) {
     const res = await fetch("https://api.groq.com/openai/v1/audio/speech", {
       method: "POST",
@@ -202,7 +221,7 @@ Teks dialog harus persis seperti naskah (jangan diterjemahkan).`;
         "Authorization": "Bearer " + GROQ_API_KEY
       },
       body: JSON.stringify({
-        model: "playai-tts",
+        model: GROQ_TTS_MODEL,
         input: text,
         voice: voice,
         response_format: "wav"
@@ -360,8 +379,9 @@ Teks dialog harus persis seperti naskah (jangan diterjemahkan).`;
           parts.push(makeSfx(s.cue, s.duration || 1.5, s.intensity));
         } else if (s.type === "voice") {
           const voice = state.charVoices[s.speaker];
+          const inputText = injectOrpheusTag(s.text, s);
           log(`🎙️ TTS [${i+1}/${segs.length}] ${s.speaker}-${s.gender}(${s.age_group}) → ${voice}\n"${(s.text||"").slice(0,40)}..."`);
-          const wav = await groqTTS(s.text, voice);
+          const wav = await groqTTS(inputText, voice);
           const mono = await decodeWavToMono(wav);
           parts.push(mono);
         }
